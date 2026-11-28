@@ -79,43 +79,65 @@ def _dataset_body(
     }
 
 
-def _weekly_request_dataset_body(company_id: str, *, complete: bool = True) -> dict[str, object]:
+def _weekly_request_dataset_body(
+    company_id: str,
+    *,
+    complete: bool = True,
+    period_count: int = 1,
+) -> dict[str, object]:
     week_start = date(2026, 1, 5)
-    next_week = datetime.combine(week_start + timedelta(days=7), time.min, tzinfo=UTC)
-    event_id = uuid4()
-    receipt = WorkRequestReceiptVersion.model_validate(
-        {
-            "event_id": event_id,
-            "event_version_id": uuid4(),
-            "source_event_key": f"synthetic-request:{uuid4().hex}",
-            "request_key_hash": hashlib.sha256(b"synthetic-request-1").hexdigest(),
-            "version": 1,
-            "event_hash": hashlib.sha256(b"synthetic-request-event-v1").hexdigest(),
-            "receipt_state": "received",
-            "first_received_at": datetime(2026, 1, 6, 9, tzinfo=UTC),
-            "workflow_key": "ops.intake",
-            "recorded_at": datetime(2026, 1, 6, 9, 5, tzinfo=UTC),
-        }
-    )
-    coverage = (
-        WeeklyWorkRequestCoverage.model_validate(
-            {
-                "week_start": week_start,
-                "status": "complete",
-                "covered_through": next_week,
-                "known_at": next_week,
-                "evidence_hash": hashlib.sha256(b"synthetic-week-coverage").hexdigest(),
-            }
+    week_starts = [week_start + timedelta(weeks=index) for index in range(period_count)]
+    receipts: list[WorkRequestReceiptVersion] = []
+    coverages: list[WeeklyWorkRequestCoverage] = []
+    for index, current_week in enumerate(week_starts):
+        first_received_at = datetime.combine(current_week + timedelta(days=1), time(9), tzinfo=UTC)
+        receipts.append(
+            WorkRequestReceiptVersion.model_validate(
+                {
+                    "event_id": uuid4(),
+                    "event_version_id": uuid4(),
+                    "source_event_key": f"synthetic-request:{uuid4().hex}",
+                    "request_key_hash": hashlib.sha256(
+                        f"synthetic-request-key-{index}".encode()
+                    ).hexdigest(),
+                    "version": 1,
+                    "event_hash": hashlib.sha256(
+                        f"synthetic-request-event-v1-{index}".encode()
+                    ).hexdigest(),
+                    "receipt_state": "received",
+                    "first_received_at": first_received_at,
+                    "workflow_key": "ops.intake",
+                    "recorded_at": first_received_at + timedelta(minutes=5),
+                }
+            )
         )
-        if complete
-        else WeeklyWorkRequestCoverage.model_validate(
-            {
-                "week_start": week_start,
-                "status": "unknown",
-                "reason_code": "coverage_unknown",
-            }
-        )
-    )
+        if complete:
+            next_week = datetime.combine(current_week + timedelta(days=7), time.min, tzinfo=UTC)
+            coverages.append(
+                WeeklyWorkRequestCoverage.model_validate(
+                    {
+                        "week_start": current_week,
+                        "status": "complete",
+                        "covered_through": next_week,
+                        "known_at": next_week,
+                        "evidence_hash": hashlib.sha256(
+                            f"synthetic-week-coverage-{index}".encode()
+                        ).hexdigest(),
+                    }
+                )
+            )
+        else:
+            coverages.append(
+                WeeklyWorkRequestCoverage.model_validate(
+                    {
+                        "week_start": current_week,
+                        "status": "unknown",
+                        "reason_code": "coverage_unknown",
+                    }
+                )
+            )
+    final_period_end = week_starts[-1]
+    snapshot_as_of = datetime.combine(final_period_end + timedelta(days=7), time(12), tzinfo=UTC)
     snapshot = WeeklyWorkRequestSnapshot.model_validate(
         {
             "data_origin": "synthetic_fixture",
@@ -130,11 +152,11 @@ def _weekly_request_dataset_body(company_id: str, *, complete: bool = True) -> d
             ).hexdigest(),
             "calendar_timezone": "Etc/UTC",
             "period_start": week_start,
-            "period_end": week_start,
-            "snapshot_as_of": datetime(2026, 1, 13, 12, tzinfo=UTC),
+            "period_end": final_period_end,
+            "snapshot_as_of": snapshot_as_of,
             "first_received_semantics": "explicit_synthetic_fixture_timestamp",
-            "receipt_versions": [receipt],
-            "period_coverage": [coverage],
+            "receipt_versions": receipts,
+            "period_coverage": coverages,
         }
     )
     dataset = build_weekly_work_request_dataset(snapshot).dataset
@@ -400,6 +422,11 @@ def test_forecasting_api_versions_replays_and_requires_independent_reviewer(
         catalog = forecast_client.get(f"{base}/catalog", headers=owner_headers)
         assert catalog.status_code == 200, catalog.text
         assert catalog.json()["maximum_observations_per_dataset"] == 20_000
+        assert (
+            catalog.json()["evaluation_engine_version"] == "businessflow.forecasting-evaluation.v2"
+        )
+        assert "bias" in catalog.json()["supported_metrics"]
+        assert catalog.json()["weekly_work_request_minimum_validation_periods"] == 12
         assert catalog.json()["policy_defaults"]["production_activation"] == (
             "blocked_pending_governance_and_approval"
         )
@@ -574,6 +601,130 @@ def test_forecasting_api_versions_replays_and_requires_independent_reviewer(
     )
 
 
+def test_holdout_reuse_is_blocked_across_overlapping_dataset_versions(
+    _clear_forecast_evidence, client, settings
+) -> None:
+    owner_tokens = register_user(client, f"m17-overlap-owner-{uuid4().hex}@example.com")
+    owner_headers = auth_headers(owner_tokens)
+    tenant = create_tenant(
+        client,
+        owner_tokens,
+        name="M17 holdout overlap tenant",
+        company_name="M17 holdout overlap company",
+        key=f"m17-overlap-{uuid4().hex}",
+    )
+    base = _base(tenant["id"])
+    enabled_settings = settings.model_copy(update={"forecasting_enabled": True})
+    first_body = _dataset_body(data_origin="synthetic_fixture")
+    first_body.update(
+        {
+            "dataset_key": "m17.daily.overlap.first",
+            "display_name": "Synthetic overlapping holdout fixture one",
+        }
+    )
+    second_body = _dataset_body(data_origin="synthetic_fixture")
+    second_body.update(
+        {
+            "dataset_key": "m17.daily.overlap.second",
+            "display_name": "Synthetic overlapping holdout fixture two",
+        }
+    )
+    second_observations = second_body["observations"]
+    assert isinstance(second_observations, list)
+    for index, observation in enumerate(second_observations, start=1):
+        assert isinstance(observation, dict)
+        source_reference = observation["source_reference"]
+        assert isinstance(source_reference, dict)
+        source_reference.update(
+            {
+                "source_id": "test.alternate-source",
+                "source_hash": "c" * 64,
+                "record_locator": f"alternate-row:{index}",
+                "record_hash": hashlib.sha256(f"alternate-record-{index}".encode()).hexdigest(),
+            }
+        )
+
+    with TestClient(create_app(enabled_settings), raise_server_exceptions=False) as forecast_client:
+        created_datasets = [
+            forecast_client.post(f"{base}/datasets", json=body, headers=owner_headers)
+            for body in (first_body, second_body)
+        ]
+        assert all(response.status_code == 201 for response in created_datasets), [
+            response.text for response in created_datasets
+        ]
+        dataset_ids = [response.json()["dataset"]["id"] for response in created_datasets]
+        model_response = forecast_client.post(
+            f"{base}/models",
+            json={
+                "model_key": "m17.overlap.naive",
+                "display_name": "Naive last-value overlap baseline",
+                "definition": {"kind": "naive_last_value"},
+            },
+            headers=owner_headers,
+        )
+        assert model_response.status_code == 201, model_response.text
+        model_id = model_response.json()["id"]
+        protocol_response = forecast_client.post(
+            f"{base}/protocols",
+            json={
+                "protocol_key": "m17.overlap.daily.protocol",
+                "display_name": "Overlap guard daily protocol",
+                "target_key": "revenue",
+                "frequency": "daily",
+                "horizon_periods": 1,
+                "validation_periods": 2,
+                "holdout_periods": 2,
+                "metrics": ["mae", "bias"],
+            },
+            headers=owner_headers,
+        )
+        assert protocol_response.status_code == 201, protocol_response.text
+        protocol_id = protocol_response.json()["id"]
+
+        validations = [
+            forecast_client.post(
+                f"{base}/evaluations",
+                json={
+                    "dataset_version_id": dataset_id,
+                    "protocol_version_id": protocol_id,
+                    "model_version_ids": [model_id],
+                    "stage": "validation",
+                },
+                headers=owner_headers,
+            )
+            for dataset_id in dataset_ids
+        ]
+        assert all(response.status_code == 201 for response in validations), [
+            response.text for response in validations
+        ]
+        first_holdout = forecast_client.post(
+            f"{base}/evaluations",
+            json={
+                "dataset_version_id": dataset_ids[0],
+                "protocol_version_id": protocol_id,
+                "model_version_ids": [model_id],
+                "stage": "holdout",
+                "calibration_evaluation_id": validations[0].json()["evaluation"]["id"],
+            },
+            headers=owner_headers,
+        )
+        assert first_holdout.status_code == 201, first_holdout.text
+
+        overlapping_holdout = forecast_client.post(
+            f"{base}/evaluations",
+            json={
+                "dataset_version_id": dataset_ids[1],
+                "protocol_version_id": protocol_id,
+                "model_version_ids": [model_id],
+                "stage": "holdout",
+                "calibration_evaluation_id": validations[1].json()["evaluation"]["id"],
+            },
+            headers=owner_headers,
+        )
+        assert overlapping_holdout.status_code == 409, overlapping_holdout.text
+        assert overlapping_holdout.json()["error"]["code"] == "forecast_holdout_data_overlap"
+
+
 def test_weekly_work_request_dataset_uses_m17_one_week_run_and_replay(
     _clear_forecast_evidence, client, settings
 ) -> None:
@@ -698,6 +849,117 @@ def test_weekly_work_request_dataset_uses_m17_one_week_run_and_replay(
         insufficient_point = abstention["result_snapshot"]["forecast_points"][0]
         assert insufficient_point["prediction"] is None
         assert insufficient_point["reason_codes"] == ["insufficient_training_history"]
+
+
+def test_weekly_work_request_evaluation_readiness_and_replay_are_time_aware(
+    _clear_forecast_evidence, client, settings
+) -> None:
+    owner_tokens = register_user(client, f"m17-weekly-eval-owner-{uuid4().hex}@example.com")
+    owner_headers = auth_headers(owner_tokens)
+    tenant = create_tenant(
+        client,
+        owner_tokens,
+        name="M17 weekly evaluation tenant",
+        company_name="M17 weekly evaluation company",
+        key=f"m17-weekly-eval-{uuid4().hex}",
+    )
+    base = _base(tenant["id"])
+    enabled_settings = settings.model_copy(update={"forecasting_enabled": True})
+
+    with TestClient(create_app(enabled_settings), raise_server_exceptions=False) as forecast_client:
+        created_dataset = forecast_client.post(
+            f"{base}/datasets",
+            json=_weekly_request_dataset_body(tenant["company"]["id"], period_count=16),
+            headers=owner_headers,
+        )
+        assert created_dataset.status_code == 201, created_dataset.text
+        dataset = created_dataset.json()
+        dataset_id = dataset["dataset"]["id"]
+        assert dataset["dataset"]["observation_count"] == 16
+        assert dataset["eligibility"]["eligibility_for_backtesting"] == "candidate"
+
+        created_model = forecast_client.post(
+            f"{base}/models",
+            json={
+                "model_key": "m17.weekly.eval.naive",
+                "display_name": "Weekly evaluation naive baseline",
+                "definition": {"kind": "naive_last_value"},
+            },
+            headers=owner_headers,
+        )
+        assert created_model.status_code == 201, created_model.text
+        model_id = created_model.json()["id"]
+        created_protocol = forecast_client.post(
+            f"{base}/protocols",
+            json={
+                "protocol_key": "m17.weekly.eval.protocol",
+                "display_name": "Weekly work-request chronological evaluation",
+                "target_key": "operations.weekly_work_requests",
+                "frequency": "weekly",
+                "horizon_periods": 1,
+                "validation_periods": 12,
+                "holdout_periods": 2,
+                "metrics": ["mae", "bias"],
+            },
+            headers=owner_headers,
+        )
+        assert created_protocol.status_code == 201, created_protocol.text
+        protocol_id = created_protocol.json()["id"]
+
+        created_validation = forecast_client.post(
+            f"{base}/evaluations",
+            json={
+                "dataset_version_id": dataset_id,
+                "protocol_version_id": protocol_id,
+                "model_version_ids": [model_id],
+                "stage": "validation",
+            },
+            headers=owner_headers,
+        )
+        assert created_validation.status_code == 201, created_validation.text
+        validation = created_validation.json()
+        validation_id = validation["evaluation"]["id"]
+        assert validation["evaluation"]["evaluation_status"] == "evaluated"
+        assert validation["result_snapshot"]["engine_version"] == (
+            "businessflow.forecasting-evaluation.v2"
+        )
+        readiness = validation["result_snapshot"]["evaluation_readiness"]
+        assert readiness["status"] == "ready_for_synthetic_holdout"
+        assert readiness["valid_evaluation_periods"] == 12
+        assert readiness["scope"] == "synthetic_engineering_only_not_business_acceptance"
+        split = validation["result_snapshot"]["split"]
+        assert split["method"] == "chronological_expanding_window_rolling_origin"
+        assert split["random_split_used"] is False
+        assert split["validation_end_period"] < split["holdout_start_period"]
+        assert len(validation["result_snapshot"]["evaluation_window"]["combined_fingerprint"]) == 64
+
+        validation_replay = forecast_client.post(
+            f"{base}/evaluations/{validation_id}/verify", headers=owner_headers
+        )
+        assert validation_replay.status_code == 200, validation_replay.text
+        assert validation_replay.json()["replay_status"] == "verified"
+
+        created_holdout = forecast_client.post(
+            f"{base}/evaluations",
+            json={
+                "dataset_version_id": dataset_id,
+                "protocol_version_id": protocol_id,
+                "model_version_ids": [model_id],
+                "stage": "holdout",
+                "calibration_evaluation_id": validation_id,
+            },
+            headers=owner_headers,
+        )
+        assert created_holdout.status_code == 201, created_holdout.text
+        holdout = created_holdout.json()
+        assert holdout["evaluation"]["evaluation_status"] == "evaluated"
+        assert holdout["result_snapshot"]["calibration_evaluation_id"] == validation_id
+        assert holdout["result_snapshot"]["split"]["holdout_uses_one_fixed_forecast_origin"] is True
+        holdout_replay = forecast_client.post(
+            f"{base}/evaluations/{holdout['evaluation']['id']}/verify", headers=owner_headers
+        )
+        assert holdout_replay.status_code == 200, holdout_replay.text
+        assert holdout_replay.json()["replay_status"] == "verified"
 
 
 def test_synthetic_fixture_approval_block_is_reached_with_complete_holdout_evidence(

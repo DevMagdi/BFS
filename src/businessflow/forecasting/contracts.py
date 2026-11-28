@@ -25,6 +25,7 @@ KEY_PATTERN = r"^[a-z][a-z0-9._-]{1,63}$"
 WEEKLY_WORK_REQUEST_TARGET_KEY = "operations.weekly_work_requests"
 WEEKLY_WORK_REQUEST_FREQUENCY: Literal["weekly"] = "weekly"
 WEEKLY_WORK_REQUEST_HORIZON_PERIODS = 1
+WEEKLY_WORK_REQUEST_MIN_VALID_EVALUATION_PERIODS = 12
 
 HashText = Annotated[str, StringConstraints(strict=True, pattern=HASH_PATTERN)]
 UUIDText = Annotated[UUID, Field(strict=False)]
@@ -347,7 +348,7 @@ class ForecastEvaluationProtocolCreate(ForecastContractModel):
     validation_periods: Annotated[int, Field(strict=True, ge=1, le=3_660)]
     holdout_periods: Annotated[int, Field(strict=True, ge=1, le=3_660)]
     metrics: Annotated[
-        list[Literal["mae", "rmse", "mape", "smape"]], Field(min_length=1, max_length=4)
+        list[Literal["mae", "rmse", "bias", "mape", "smape"]], Field(min_length=1, max_length=5)
     ]
     # These are technical defaults, not company-approved business policy.
     missing_actual_policy: Literal["exclude_and_report", "block_evaluation_if_missing_actuals"] = (
@@ -576,9 +577,11 @@ class ForecastPolicyDefaults(ForecastContractModel):
 class ForecastCatalogResponse(ForecastContractModel):
     schema_version: Literal[1]
     engine_version: str
+    evaluation_engine_version: str
+    weekly_work_request_minimum_validation_periods: Annotated[int, Field(strict=True, ge=1)]
     supported_frequencies: list[Literal["daily", "weekly", "monthly"]]
     supported_baselines: list[Literal["naive_last_value", "seasonal_naive", "moving_average"]]
-    supported_metrics: list[Literal["mae", "rmse", "mape", "smape"]]
+    supported_metrics: list[Literal["mae", "rmse", "bias", "mape", "smape"]]
     maximum_observations_per_dataset: int
     maximum_models_per_evaluation: int
     maximum_evaluation_points: int

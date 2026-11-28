@@ -6,12 +6,14 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import ROUND_CEILING, ROUND_HALF_EVEN, Decimal, localcontext
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from pydantic import TypeAdapter, ValidationError
 
 from businessflow.calculation_core.decimal import decimal_text, parse_decimal_text
 from businessflow.forecasting.contracts import (
+    WEEKLY_WORK_REQUEST_MIN_VALID_EVALUATION_PERIODS,
+    WEEKLY_WORK_REQUEST_TARGET_KEY,
     ForecastDatasetCreate,
     ForecastEvaluationProtocolCreate,
     ForecastModelDefinition,
@@ -19,6 +21,8 @@ from businessflow.forecasting.contracts import (
 from businessflow.metrics.snapshot import content_hash
 
 FORECAST_ENGINE_VERSION = "businessflow.forecasting-engine.v1"
+LEGACY_FORECAST_EVALUATION_ENGINE_VERSION = FORECAST_ENGINE_VERSION
+FORECAST_EVALUATION_ENGINE_VERSION = "businessflow.forecasting-evaluation.v2"
 FORECAST_SNAPSHOT_SCHEMA_VERSION = 1
 FORECAST_OUTPUT_SCALE = 18
 FORECAST_MAX_TIMELINE_PERIODS = 10_000
@@ -46,6 +50,50 @@ class _Series:
 class _Prediction:
     value: Decimal | None
     reason_codes: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluationWindowExposure:
+    """Hashed source/time/content identities for an evaluation window."""
+
+    stage: Literal["validation", "holdout"]
+    start_period: date | None
+    end_period: date | None
+    period_count: int
+    series_count: int
+    observation_count: int
+    time_series_keys: frozenset[str]
+    source_record_keys: frozenset[str]
+    content_keys: frozenset[str]
+
+    def overlap_reason_codes(self, prior: EvaluationWindowExposure) -> list[str]:
+        reasons: list[str] = []
+        if self.time_series_keys & prior.time_series_keys:
+            reasons.append("evaluation_time_series_overlap")
+        if self.source_record_keys & prior.source_record_keys:
+            reasons.append("evaluation_source_record_overlap")
+        if self.content_keys & prior.content_keys:
+            reasons.append("evaluation_record_content_overlap")
+        return reasons
+
+    def snapshot(self) -> dict[str, object]:
+        fingerprints = {
+            "time_series": content_hash(sorted(self.time_series_keys)),
+            "source_records": content_hash(sorted(self.source_record_keys)),
+            "record_content": content_hash(sorted(self.content_keys)),
+        }
+        return {
+            "schema_version": 1,
+            "method": "period_series_source_record_and_content_fingerprints_v1",
+            "stage": self.stage,
+            "start_period": self.start_period.isoformat() if self.start_period else None,
+            "end_period": self.end_period.isoformat() if self.end_period else None,
+            "period_count": self.period_count,
+            "series_count": self.series_count,
+            "observation_count": self.observation_count,
+            "fingerprints": fingerprints,
+            "combined_fingerprint": content_hash(fingerprints),
+        }
 
 
 def _next_period(value: date, frequency: str) -> date:
@@ -185,10 +233,84 @@ def _dataset_series(dataset: ForecastDatasetCreate) -> tuple[list[date], list[_S
     return timeline, series
 
 
+def evaluation_window_exposure(
+    dataset_snapshot: dict[str, object],
+    protocol_definition: dict[str, object],
+    stage: Literal["validation", "holdout"],
+) -> EvaluationWindowExposure:
+    """Fingerprint the exact chronological window without trusting dataset-version IDs."""
+    dataset = ForecastDatasetCreate.model_validate_json(json.dumps(dataset_snapshot))
+    protocol = ForecastEvaluationProtocolCreate.model_validate(protocol_definition)
+    if dataset.target_key != protocol.target_key or dataset.frequency != protocol.frequency:
+        raise ValueError("dataset and protocol target/frequency do not match")
+    timeline, series = _dataset_series(dataset)
+    validation_start = len(timeline) - protocol.validation_periods - protocol.holdout_periods
+    holdout_start = len(timeline) - protocol.holdout_periods
+    if stage == "validation":
+        start_index = max(0, validation_start)
+        end_index = max(start_index, min(holdout_start, len(timeline)))
+    else:
+        start_index = max(0, min(holdout_start, len(timeline)))
+        end_index = len(timeline)
+    selected_periods = timeline[start_index:end_index]
+    selected_period_set = set(selected_periods)
+    time_series_keys = frozenset(
+        content_hash(
+            {
+                "target_key": dataset.target_key,
+                "frequency": dataset.frequency,
+                "period_start": observation.period_start.isoformat(),
+                "dimension_values": observation.dimension_values,
+            }
+        )
+        for observation in dataset.observations
+        if observation.period_start in selected_period_set
+    )
+    source_record_keys = frozenset(
+        content_hash(
+            {
+                "source_id": observation.source_reference.source_id,
+                "record_locator": observation.source_reference.record_locator,
+            }
+        )
+        for observation in dataset.observations
+        if observation.period_start in selected_period_set
+    )
+    content_keys = frozenset(
+        observation.source_reference.record_hash
+        for observation in dataset.observations
+        if observation.period_start in selected_period_set
+    )
+    return EvaluationWindowExposure(
+        stage=stage,
+        start_period=selected_periods[0] if selected_periods else None,
+        end_period=selected_periods[-1] if selected_periods else None,
+        period_count=len(selected_periods),
+        series_count=len(series),
+        observation_count=sum(
+            observation.period_start in selected_period_set for observation in dataset.observations
+        ),
+        time_series_keys=time_series_keys,
+        source_record_keys=source_record_keys,
+        content_keys=content_keys,
+    )
+
+
 def _history_observation_count(series: _Series, timeline: list[date], block_start: int) -> int:
     if block_start <= 0:
         return 0
     return bisect_right(series.observed_periods, timeline[block_start - 1])
+
+
+def _contiguous_history_period_count(
+    series: _Series, timeline: list[date], block_start: int
+) -> int:
+    count = 0
+    for index in range(block_start - 1, -1, -1):
+        if series.values.get(timeline[index]) is None:
+            break
+        count += 1
+    return count
 
 
 def _model_forecasts(
@@ -329,6 +451,9 @@ def _metric_result(
             context.prec = 256
             squared_mean = sum((error * error for error in errors), Decimal(0)) / Decimal(count)
             value = squared_mean.sqrt().quantize(_OUTPUT_QUANTUM, rounding=ROUND_HALF_EVEN)
+        result_unit = unit
+    elif metric == "bias":
+        value = _decimal_mean(errors)
         result_unit = unit
     elif metric == "mape":
         if any(actual == 0 for actual, _forecast in pairs):
@@ -497,10 +622,12 @@ def _no_evaluation_result(
     target_key: str,
     frequency: str,
     dataset_eligibility: dict[str, object] | None = None,
+    engine_version: str = FORECAST_EVALUATION_ENGINE_VERSION,
+    evaluation_readiness: dict[str, object] | None = None,
 ) -> dict[str, object]:
     result: dict[str, object] = {
         "snapshot_schema_version": FORECAST_SNAPSHOT_SCHEMA_VERSION,
-        "engine_version": FORECAST_ENGINE_VERSION,
+        "engine_version": engine_version,
         "stage": stage,
         "evaluation_status": "not_evaluable",
         "reason_codes": [reason_code],
@@ -524,6 +651,23 @@ def _no_evaluation_result(
     }
     if dataset_eligibility is not None:
         result["dataset_eligibility"] = dataset_eligibility
+    if evaluation_readiness is None and engine_version == FORECAST_EVALUATION_ENGINE_VERSION:
+        evaluation_readiness = {
+            "status": "blocked",
+            "scope": (
+                "synthetic_engineering_only_not_business_acceptance"
+                if target_key == WEEKLY_WORK_REQUEST_TARGET_KEY
+                else "technical_evaluation_only_not_business_approval"
+            ),
+            "valid_evaluation_periods": 0,
+            "reason_codes": [reason_code],
+        }
+        if target_key == WEEKLY_WORK_REQUEST_TARGET_KEY:
+            evaluation_readiness["minimum_valid_evaluation_periods"] = (
+                WEEKLY_WORK_REQUEST_MIN_VALID_EVALUATION_PERIODS
+            )
+    if evaluation_readiness is not None:
+        result["evaluation_readiness"] = evaluation_readiness
     return result
 
 
@@ -558,19 +702,80 @@ def calculate_forecast_evaluation(
     model_versions: list[dict[str, object]],
     stage: str,
     calibration_snapshot: dict[str, object] | None = None,
+    engine_version: str = FORECAST_EVALUATION_ENGINE_VERSION,
 ) -> dict[str, object]:
     """Evaluate deterministic baselines on chronological rolling-origin windows.
 
     Every prediction in a block sees only observations strictly before that block. Missing values
-    are never imputed. The holdout is disjoint from training/validation and may be consumed only
-    once for a dataset/protocol pair by the persistence service.
+    are never imputed. The persistence service enforces holdout non-reuse by source, time, and
+    content fingerprints; version identifiers alone do not establish independence.
     """
+    if engine_version not in {
+        LEGACY_FORECAST_EVALUATION_ENGINE_VERSION,
+        FORECAST_EVALUATION_ENGINE_VERSION,
+    }:
+        raise ValueError("forecast evaluation engine version is unsupported")
+    legacy_engine = engine_version == LEGACY_FORECAST_EVALUATION_ENGINE_VERSION
     dataset = ForecastDatasetCreate.model_validate_json(json.dumps(dataset_snapshot))
     protocol = ForecastEvaluationProtocolCreate.model_validate(protocol_definition)
     if stage not in {"validation", "holdout"}:
         raise ValueError("evaluation stage is invalid")
     if dataset.target_key != protocol.target_key or dataset.frequency != protocol.frequency:
         raise ValueError("dataset and protocol target/frequency do not match")
+    is_weekly_work_request_target = dataset.target_key == WEEKLY_WORK_REQUEST_TARGET_KEY
+    if (
+        not legacy_engine
+        and is_weekly_work_request_target
+        and stage == "validation"
+        and protocol.validation_periods < WEEKLY_WORK_REQUEST_MIN_VALID_EVALUATION_PERIODS
+    ):
+        reason = "minimum_weekly_validation_periods_not_met"
+        return _no_evaluation_result(
+            stage=stage,
+            reason_code=reason,
+            dataset_origin=dataset.data_origin,
+            target_key=dataset.target_key,
+            frequency=dataset.frequency,
+            engine_version=engine_version,
+            evaluation_readiness={
+                "status": "blocked",
+                "scope": "synthetic_engineering_only_not_business_acceptance",
+                "minimum_valid_evaluation_periods": (
+                    WEEKLY_WORK_REQUEST_MIN_VALID_EVALUATION_PERIODS
+                ),
+                "configured_validation_periods": protocol.validation_periods,
+                "valid_evaluation_periods": 0,
+                "reason_codes": [reason],
+            },
+        )
+    if not legacy_engine and is_weekly_work_request_target and stage == "holdout":
+        readiness = (
+            calibration_snapshot.get("evaluation_readiness")
+            if calibration_snapshot is not None
+            else None
+        )
+        if (
+            not isinstance(readiness, dict)
+            or readiness.get("status") != "ready_for_synthetic_holdout"
+        ):
+            reason = "validation_evaluation_not_ready_for_holdout"
+            return _no_evaluation_result(
+                stage=stage,
+                reason_code=reason,
+                dataset_origin=dataset.data_origin,
+                target_key=dataset.target_key,
+                frequency=dataset.frequency,
+                engine_version=engine_version,
+                evaluation_readiness={
+                    "status": "blocked",
+                    "scope": "synthetic_engineering_only_not_business_acceptance",
+                    "minimum_valid_evaluation_periods": (
+                        WEEKLY_WORK_REQUEST_MIN_VALID_EVALUATION_PERIODS
+                    ),
+                    "valid_evaluation_periods": 0,
+                    "reason_codes": [reason],
+                },
+            )
     dataset_eligibility = assess_forecast_dataset(dataset)
     if dataset_eligibility["eligibility_for_backtesting"] == "blocked":
         codes = cast(list[str], dataset_eligibility["reason_codes"])
@@ -594,6 +799,7 @@ def calculate_forecast_evaluation(
             target_key=dataset.target_key,
             frequency=dataset.frequency,
             dataset_eligibility=dataset_eligibility,
+            engine_version=engine_version,
         )
     timeline, series = _dataset_series(dataset)
     if len(timeline) * len(series) > FORECAST_MAX_PANEL_CELLS:
@@ -603,6 +809,7 @@ def calculate_forecast_evaluation(
             dataset_origin=dataset.data_origin,
             target_key=dataset.target_key,
             frequency=dataset.frequency,
+            engine_version=engine_version,
         )
     validation_start = len(timeline) - protocol.validation_periods - protocol.holdout_periods
     holdout_start = len(timeline) - protocol.holdout_periods
@@ -613,6 +820,7 @@ def calculate_forecast_evaluation(
             dataset_origin=dataset.data_origin,
             target_key=dataset.target_key,
             frequency=dataset.frequency,
+            engine_version=engine_version,
         )
     if stage == "validation":
         evaluation_start, evaluation_end = validation_start, holdout_start
@@ -626,6 +834,7 @@ def calculate_forecast_evaluation(
             target_key=dataset.target_key,
             frequency=dataset.frequency,
             dataset_eligibility=dataset_eligibility,
+            engine_version=engine_version,
         )
     expected_count = (evaluation_end - evaluation_start) * len(series)
     window_missing_actual_count = sum(
@@ -644,6 +853,7 @@ def calculate_forecast_evaluation(
             target_key=dataset.target_key,
             frequency=dataset.frequency,
             dataset_eligibility=dataset_eligibility,
+            engine_version=engine_version,
         )
         result["sample_summary"] = {
             "series_count": len(series),
@@ -690,6 +900,7 @@ def calculate_forecast_evaluation(
             dataset_origin=dataset.data_origin,
             target_key=dataset.target_key,
             frequency=dataset.frequency,
+            engine_version=engine_version,
         )
     if block_count > FORECAST_MAX_EVALUATION_BLOCKS:
         return _no_evaluation_result(
@@ -698,12 +909,68 @@ def calculate_forecast_evaluation(
             dataset_origin=dataset.data_origin,
             target_key=dataset.target_key,
             frequency=dataset.frequency,
+            engine_version=engine_version,
         )
     if len(normalized_models) > 8:
         raise ValueError("forecast evaluation exceeds the eight-model limit")
     model_ids = [cast(str, model["id"]) for model in normalized_models]
     if len(model_ids) != len(set(model_ids)):
         raise ValueError("forecast evaluation contains duplicate model identifiers")
+
+    training_history_floor: dict[str, object] | None = None
+    if not legacy_engine and is_weekly_work_request_target:
+        contiguous_by_series = {
+            series_item.key: _contiguous_history_period_count(
+                series_item, timeline, evaluation_start
+            )
+            for series_item in series
+        }
+        model_requirements = [
+            {
+                "model_version_id": cast(str, model["id"]),
+                "model_hash": model["model_hash"],
+                "minimum_training_observations": cast(int, model["minimum_training_observations"]),
+            }
+            for model in normalized_models
+        ]
+        failures = [
+            (cast(str, model["id"]), series_item.key)
+            for model in normalized_models
+            for series_item in series
+            if contiguous_by_series[series_item.key]
+            < cast(int, model["minimum_training_observations"])
+        ]
+        training_history_floor = {
+            "basis": "M17_model_minimums_and_contiguous_complete_weekly_periods",
+            "status": "blocked" if failures else "ready",
+            "first_evaluation_origin_period": timeline[evaluation_start].isoformat(),
+            "model_requirements": model_requirements,
+            "series_count": len(series),
+            "minimum_contiguous_training_periods_available": min(contiguous_by_series.values()),
+            "blocking_model_series_count": len(failures),
+        }
+        if failures:
+            reason = "insufficient_training_history_for_model"
+            return _no_evaluation_result(
+                stage=stage,
+                reason_code=reason,
+                dataset_origin=dataset.data_origin,
+                target_key=dataset.target_key,
+                frequency=dataset.frequency,
+                dataset_eligibility=dataset_eligibility,
+                engine_version=engine_version,
+                evaluation_readiness={
+                    "status": "blocked",
+                    "scope": "synthetic_engineering_only_not_business_acceptance",
+                    "minimum_valid_evaluation_periods": (
+                        WEEKLY_WORK_REQUEST_MIN_VALID_EVALUATION_PERIODS
+                    ),
+                    "configured_validation_periods": protocol.validation_periods,
+                    "valid_evaluation_periods": 0,
+                    "training_history_floor": training_history_floor,
+                    "reason_codes": [reason],
+                },
+            )
 
     prediction_points: list[dict[str, object]] = []
     missing_actual_count = 0
@@ -832,6 +1099,13 @@ def calculate_forecast_evaluation(
             for prediction in cast(list[object], point["model_predictions"])
         )
     ]
+    common_period_counts: dict[str, int] = defaultdict(int)
+    for point in common_points:
+        common_period_counts[cast(str, point["period_start"])] += 1
+    valid_evaluation_period_count = sum(
+        point_count == len(series) for point_count in common_period_counts.values()
+    )
+    expected_evaluation_period_count = evaluation_end - evaluation_start
     common_by_model: dict[str, list[tuple[Decimal, Decimal]]] = {
         cast(str, model["id"]): [] for model in normalized_models
     }
@@ -876,9 +1150,50 @@ def calculate_forecast_evaluation(
     validation_id = (
         calibration_snapshot.get("evaluation_id") if calibration_snapshot is not None else None
     )
-    return {
+    evaluation_readiness: dict[str, object] | None = None
+    evaluation_window: dict[str, object] | None = None
+    if not legacy_engine:
+        readiness_reasons: list[str] = []
+        if stage == "validation" and status != "evaluated":
+            readiness_reasons.append("validation_evaluation_incomplete")
+        if stage == "validation" and is_weekly_work_request_target:
+            if dataset.data_origin != "synthetic_fixture":
+                readiness_reasons.append("synthetic_fixture_scope_required")
+            if valid_evaluation_period_count < WEEKLY_WORK_REQUEST_MIN_VALID_EVALUATION_PERIODS:
+                readiness_reasons.append("minimum_valid_validation_periods_not_met")
+            if training_history_floor is None or training_history_floor.get("status") != "ready":
+                readiness_reasons.append("training_history_floor_not_met")
+            readiness_status = "ready_for_synthetic_holdout" if not readiness_reasons else "blocked"
+            readiness_scope = "synthetic_engineering_only_not_business_acceptance"
+        elif stage == "validation":
+            readiness_status = "ready_for_holdout" if not readiness_reasons else "blocked"
+            readiness_scope = "technical_evaluation_only_not_business_approval"
+        else:
+            readiness_status = "holdout_complete" if status == "evaluated" else "holdout_incomplete"
+            readiness_scope = "technical_holdout_evidence_not_business_approval"
+            if status != "evaluated":
+                readiness_reasons.append("holdout_evaluation_incomplete")
+        evaluation_readiness = {
+            "status": readiness_status,
+            "scope": readiness_scope,
+            "configured_validation_periods": protocol.validation_periods,
+            "expected_evaluation_periods": expected_evaluation_period_count,
+            "valid_evaluation_periods": valid_evaluation_period_count,
+            "training_history_floor": training_history_floor,
+            "reason_codes": readiness_reasons,
+        }
+        if is_weekly_work_request_target:
+            evaluation_readiness["minimum_valid_evaluation_periods"] = (
+                WEEKLY_WORK_REQUEST_MIN_VALID_EVALUATION_PERIODS
+            )
+        evaluation_window = evaluation_window_exposure(
+            dataset_snapshot,
+            protocol_definition,
+            cast(Literal["validation", "holdout"], stage),
+        ).snapshot()
+    evaluation_result: dict[str, object] = {
         "snapshot_schema_version": FORECAST_SNAPSHOT_SCHEMA_VERSION,
-        "engine_version": FORECAST_ENGINE_VERSION,
+        "engine_version": engine_version,
         "stage": stage,
         "evaluation_status": status,
         "reason_codes": reason_codes,
@@ -946,6 +1261,11 @@ def calculate_forecast_evaluation(
             "synthetic_customer_validation": "not_claimed",
         },
     }
+    if evaluation_readiness is not None:
+        evaluation_result["evaluation_readiness"] = evaluation_readiness
+    if evaluation_window is not None:
+        evaluation_result["evaluation_window"] = evaluation_window
+    return evaluation_result
 
 
 def calculate_future_forecast(

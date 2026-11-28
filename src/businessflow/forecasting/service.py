@@ -14,15 +14,20 @@ from businessflow.config import Settings
 from businessflow.errors import ApiError
 from businessflow.forecasting.calculation import (
     FORECAST_ENGINE_VERSION,
+    FORECAST_EVALUATION_ENGINE_VERSION,
     FORECAST_MAX_EVALUATION_POINTS,
     FORECAST_MAX_FORECAST_POINTS,
+    LEGACY_FORECAST_EVALUATION_ENGINE_VERSION,
     assess_forecast_dataset,
     calculate_forecast_evaluation,
     calculate_future_forecast,
+    evaluation_window_exposure,
     model_comparison_summary,
     validate_replay_snapshot,
 )
 from businessflow.forecasting.contracts import (
+    WEEKLY_WORK_REQUEST_MIN_VALID_EVALUATION_PERIODS,
+    WEEKLY_WORK_REQUEST_TARGET_KEY,
     ForecastCatalogResponse,
     ForecastDatasetCreate,
     ForecastDatasetDetail,
@@ -538,9 +543,9 @@ def _evaluation_input_snapshot(
     models: list[ForecastModelVersion],
     stage: str,
     calibration: ForecastEvaluation | None,
-    engine_version: str = FORECAST_ENGINE_VERSION,
+    engine_version: str = FORECAST_EVALUATION_ENGINE_VERSION,
 ) -> dict[str, object]:
-    return {
+    snapshot: dict[str, object] = {
         "snapshot_schema_version": 1,
         "engine_version": engine_version,
         "evaluation_id": str(evaluation_id),
@@ -563,6 +568,13 @@ def _evaluation_input_snapshot(
         "policy_origin": "system_default_not_company_approved",
         "source_authority": "caller_assertions_not_independently_verified",
     }
+    if engine_version == FORECAST_EVALUATION_ENGINE_VERSION:
+        snapshot["evaluation_window"] = evaluation_window_exposure(
+            dataset.snapshot,
+            protocol.definition,
+            cast(Literal["validation", "holdout"], stage),
+        ).snapshot()
+    return snapshot
 
 
 def _evaluation_status(
@@ -579,10 +591,45 @@ def _evaluation_status(
     return "failed"
 
 
-def _failed_evaluation_result(stage: str, exc: Exception) -> dict[str, object]:
+def _has_synthetic_holdout_readiness(result_snapshot: dict[str, object]) -> bool:
+    readiness = result_snapshot.get("evaluation_readiness")
+    if not isinstance(readiness, dict):
+        return False
+    configured_periods = readiness.get("configured_validation_periods")
+    expected_periods = readiness.get("expected_evaluation_periods")
+    valid_periods = readiness.get("valid_evaluation_periods")
+    training_floor = readiness.get("training_history_floor")
+    reason_codes = readiness.get("reason_codes")
+    return (
+        readiness.get("status") == "ready_for_synthetic_holdout"
+        and readiness.get("scope") == "synthetic_engineering_only_not_business_acceptance"
+        and readiness.get("minimum_valid_evaluation_periods")
+        == WEEKLY_WORK_REQUEST_MIN_VALID_EVALUATION_PERIODS
+        and isinstance(configured_periods, int)
+        and not isinstance(configured_periods, bool)
+        and configured_periods >= WEEKLY_WORK_REQUEST_MIN_VALID_EVALUATION_PERIODS
+        and isinstance(expected_periods, int)
+        and not isinstance(expected_periods, bool)
+        and isinstance(valid_periods, int)
+        and not isinstance(valid_periods, bool)
+        and valid_periods >= WEEKLY_WORK_REQUEST_MIN_VALID_EVALUATION_PERIODS
+        and valid_periods == expected_periods
+        and isinstance(training_floor, dict)
+        and training_floor.get("status") == "ready"
+        and isinstance(reason_codes, list)
+        and not reason_codes
+    )
+
+
+def _failed_evaluation_result(
+    stage: str,
+    exc: Exception,
+    *,
+    engine_version: str = FORECAST_EVALUATION_ENGINE_VERSION,
+) -> dict[str, object]:
     return {
         "snapshot_schema_version": 1,
-        "engine_version": FORECAST_ENGINE_VERSION,
+        "engine_version": engine_version,
         "stage": stage,
         "evaluation_status": "failed",
         "reason_codes": ["deterministic_calculation_failed"],
@@ -636,9 +683,13 @@ def _verify_evaluation_record(
         raise _integrity_error()
     seen.add(row.id)
     engine_version = row.input_snapshot.get("engine_version")
+    if not isinstance(engine_version, str) or engine_version not in {
+        LEGACY_FORECAST_EVALUATION_ENGINE_VERSION,
+        FORECAST_EVALUATION_ENGINE_VERSION,
+    }:
+        raise _integrity_error()
     if (
-        not isinstance(engine_version, str)
-        or content_hash(row.input_snapshot) != row.input_hash
+        content_hash(row.input_snapshot) != row.input_hash
         or content_hash(row.result_snapshot) != row.result_hash
         or type(row.result_snapshot.get("snapshot_schema_version")) is not int
         or row.result_snapshot.get("snapshot_schema_version") != 1
@@ -670,6 +721,15 @@ def _verify_evaluation_record(
         ):
             raise _integrity_error()
     elif row.stage == "holdout":
+        raise _integrity_error()
+    if (
+        row.stage == "holdout"
+        and engine_version == FORECAST_EVALUATION_ENGINE_VERSION
+        and dataset.target_key == WEEKLY_WORK_REQUEST_TARGET_KEY
+        and (
+            calibration is None or not _has_synthetic_holdout_readiness(calibration.result_snapshot)
+        )
+    ):
         raise _integrity_error()
     expected_input = _evaluation_input_snapshot(
         evaluation_id=row.id,
@@ -994,9 +1054,13 @@ def get_forecast_catalog(
     return ForecastCatalogResponse(
         schema_version=1,
         engine_version=FORECAST_ENGINE_VERSION,
+        evaluation_engine_version=FORECAST_EVALUATION_ENGINE_VERSION,
+        weekly_work_request_minimum_validation_periods=(
+            WEEKLY_WORK_REQUEST_MIN_VALID_EVALUATION_PERIODS
+        ),
         supported_frequencies=["daily", "weekly", "monthly"],
         supported_baselines=["naive_last_value", "seasonal_naive", "moving_average"],
-        supported_metrics=["mae", "rmse", "mape", "smape"],
+        supported_metrics=["mae", "rmse", "bias", "mape", "smape"],
         maximum_observations_per_dataset=20_000,
         maximum_models_per_evaluation=8,
         maximum_evaluation_points=FORECAST_MAX_EVALUATION_POINTS,
@@ -1445,12 +1509,17 @@ def _validation_calibration(
         if require_exact_model_set
         else len(requested_model_ids) == 1 and requested_model_ids[0] in linked_model_ids
     )
+    weekly_readiness_is_valid = (
+        dataset.target_key != WEEKLY_WORK_REQUEST_TARGET_KEY
+        or _has_synthetic_holdout_readiness(calibration.result_snapshot)
+    )
     if (
         calibration.stage != "validation"
         or calibration.evaluation_status != "evaluated"
         or calibration.dataset_version_id != dataset.id
         or calibration.protocol_version_id != protocol.id
         or not model_reference_is_valid
+        or not weekly_readiness_is_valid
     ):
         raise ApiError(
             409,
@@ -1459,6 +1528,60 @@ def _validation_calibration(
             "protocol, and ordered candidate-model set.",
         )
     return calibration
+
+
+def _require_holdout_window_not_reused(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    company_id: UUID,
+    dataset: ForecastDatasetVersion,
+    protocol: ForecastEvaluationProtocolVersion,
+) -> None:
+    consumed_dataset_id = session.scalar(
+        select(ForecastEvaluation.id).where(
+            ForecastEvaluation.tenant_id == tenant_id,
+            ForecastEvaluation.company_id == company_id,
+            ForecastEvaluation.dataset_version_id == dataset.id,
+            ForecastEvaluation.stage == "holdout",
+        )
+    )
+    if consumed_dataset_id is not None:
+        raise ApiError(
+            409,
+            "forecast_holdout_already_consumed",
+            "This dataset's one-time holdout has already been consumed.",
+        )
+
+    current_exposure = evaluation_window_exposure(dataset.snapshot, protocol.definition, "holdout")
+    prior_holdout_ids = session.scalars(
+        select(ForecastEvaluation.id)
+        .where(
+            ForecastEvaluation.tenant_id == tenant_id,
+            ForecastEvaluation.company_id == company_id,
+            ForecastEvaluation.stage == "holdout",
+        )
+        .order_by(ForecastEvaluation.created_at, ForecastEvaluation.id)
+    ).all()
+    for prior_id in prior_holdout_ids:
+        prior = _get_evaluation(session, tenant_id, company_id, prior_id)
+        if prior.dataset_version_id == dataset.id:
+            continue
+        _verify_evaluation_record(session, prior)
+        prior_dataset = _get_dataset(session, tenant_id, company_id, prior.dataset_version_id)
+        prior_protocol = _get_protocol(session, tenant_id, company_id, prior.protocol_version_id)
+        prior_exposure = evaluation_window_exposure(
+            prior_dataset.snapshot,
+            prior_protocol.definition,
+            "holdout",
+        )
+        overlaps = current_exposure.overlap_reason_codes(prior_exposure)
+        if overlaps:
+            raise ApiError(
+                409,
+                "forecast_holdout_data_overlap",
+                "This holdout overlaps previously consumed Company evaluation data.",
+            )
 
 
 def create_forecast_evaluation(
@@ -1497,20 +1620,13 @@ def create_forecast_evaluation(
                 "forecast_calibration_required",
                 "A holdout must reference its prior validation evaluation.",
             )
-        previous_holdout_id = session.scalar(
-            select(ForecastEvaluation.id).where(
-                ForecastEvaluation.tenant_id == tenant_id,
-                ForecastEvaluation.company_id == access.company.id,
-                ForecastEvaluation.dataset_version_id == dataset.id,
-                ForecastEvaluation.stage == "holdout",
-            )
+        _require_holdout_window_not_reused(
+            session,
+            tenant_id=tenant_id,
+            company_id=access.company.id,
+            dataset=dataset,
+            protocol=protocol,
         )
-        if previous_holdout_id is not None:
-            raise ApiError(
-                409,
-                "forecast_holdout_already_consumed",
-                "This dataset's one-time holdout has already been consumed.",
-            )
         calibration = _validation_calibration(
             session,
             tenant_id=tenant_id,
@@ -1538,6 +1654,7 @@ def create_forecast_evaluation(
         models=models,
         stage=body.stage,
         calibration=calibration,
+        engine_version=FORECAST_EVALUATION_ENGINE_VERSION,
     )
     input_hash = content_hash(input_snapshot)
     protocol_contract = ForecastEvaluationProtocolCreate.model_validate(
@@ -1557,6 +1674,7 @@ def create_forecast_evaluation(
         {
             "evaluation_id": str(calibration.id),
             "prediction_points": calibration.result_snapshot.get("prediction_points", []),
+            "evaluation_readiness": calibration.result_snapshot.get("evaluation_readiness"),
         }
         if calibration is not None
         else None
@@ -1570,9 +1688,12 @@ def create_forecast_evaluation(
             model_versions=model_inputs,
             stage=body.stage,
             calibration_snapshot=calibration_snapshot,
+            engine_version=FORECAST_EVALUATION_ENGINE_VERSION,
         )
     except Exception as exc:
-        result_snapshot = _failed_evaluation_result(body.stage, exc)
+        result_snapshot = _failed_evaluation_result(
+            body.stage, exc, engine_version=FORECAST_EVALUATION_ENGINE_VERSION
+        )
     status = _evaluation_status(result_snapshot)
     result_hash = content_hash(result_snapshot)
     created_at = captured_at
@@ -1741,7 +1862,10 @@ def verify_forecast_evaluation(
     row = _get_evaluation(session, tenant_id, access.company.id, evaluation_id)
     _verify_evaluation_record(session, row)
     stored_engine_version = row.input_snapshot.get("engine_version")
-    if stored_engine_version != FORECAST_ENGINE_VERSION:
+    if not isinstance(stored_engine_version, str) or stored_engine_version not in {
+        LEGACY_FORECAST_EVALUATION_ENGINE_VERSION,
+        FORECAST_EVALUATION_ENGINE_VERSION,
+    }:
         return ForecastEvaluationReplayResponse(
             evaluation_id=row.id,
             replay_status="mismatch",
@@ -1764,6 +1888,7 @@ def verify_forecast_evaluation(
         models=models,
         stage=row.stage,
         calibration=calibration,
+        engine_version=stored_engine_version,
     )
     replayed_input_hash = content_hash(expected_input)
     protocol_definition = ForecastEvaluationProtocolCreate.model_validate(
@@ -1783,6 +1908,7 @@ def verify_forecast_evaluation(
         {
             "evaluation_id": str(calibration.id),
             "prediction_points": calibration.result_snapshot.get("prediction_points", []),
+            "evaluation_readiness": calibration.result_snapshot.get("evaluation_readiness"),
         }
         if calibration is not None
         else None
@@ -1797,9 +1923,12 @@ def verify_forecast_evaluation(
             model_versions=model_inputs,
             stage=row.stage,
             calibration_snapshot=calibration_snapshot,
+            engine_version=stored_engine_version,
         )
     except Exception as exc:
-        replayed_result = _failed_evaluation_result(row.stage, exc)
+        replayed_result = _failed_evaluation_result(
+            row.stage, exc, engine_version=stored_engine_version
+        )
     replayed_result_hash = content_hash(replayed_result)
     replayed_evaluation_hash = _evaluation_hash(
         evaluation_id=row.id,

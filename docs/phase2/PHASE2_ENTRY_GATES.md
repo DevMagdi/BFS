@@ -3,11 +3,12 @@
 - **Review date:** 2026-11-21 (UTC).
 - **Repository:** `DevMagdi/BFS`.
 - **Original Entry Gate review base:** `HEAD` and fetched `origin/main` were `cc2e83575c812c136fb8bddddacdc73ba6b36cde` on branch `arena/b0cc21f6-bfs` at that review.
-- **Current P2-01 execution base:** `c4025289a4283004ec15c66de698cf5f63082014` (`main` at branch start) on active branch `arena/6b90e06f-bfs`. Its Git metadata is dated 2026-11-28, after the 2026-11-21 session date; this chronology discrepancy is recorded and is not an approval date.
+- **Current Phase 2 execution base:** `6726350fcdbbcd6c0028025d939ac5661e791fbc` (`main` after P2-01) on active branch `arena/96211547-bfs`.
 - **P2-00:** Baseline Assessment is already documented; its existing workspace report is [`PHASE2_BASELINE_ASSESSMENT.md`](PHASE2_BASELINE_ASSESSMENT.md). This package does not repeat P2-00.
 - **Human/business Entry Gates status:** **PENDING** — no Use-case Selection, Source Authorization, Governance, or Evaluation Protocol Approval has been recorded.
 - **Engineering authorization:** Phase 2 owner has authorized sequential synthetic/non-production engineering. P2-01 may proceed within [`OWNER_DECISION_BRIEF.md`](OWNER_DECISION_BRIEF.md); this does not close any Entry Gate or authorize real-source or production use.
-- **P2-01 status:** Synthetic/non-production implementation is in progress on the active branch. The typed builder and M17 lineage/readiness guards are implemented; Ruff, mypy, and 289 unit tests pass. PostgreSQL-backed API verification and PR/CI remain pending. No real source or customer/production data is available or authorized.
+- **P2-01 status:** Bounded synthetic/non-production implementation is complete in [PR #44](https://github.com/DevMagdi/BFS/pull/44), merged as `6726350fcdbbcd6c0028025d939ac5661e791fbc`; post-merge CI passed in run `46170604732`, including PostgreSQL integration, formatting/lint, typing, and migration/model-drift checks. No real source or customer/production data is available or authorized.
+- **P2-02 status:** Bounded synthetic M17 integration is in progress; implementation constrains this target to weekly grain and one-week horizon and exercises Company-scoped lineage through the M17 run/replay path. No real source or customer/production data is available or authorized.
 
 ## Executive determination
 
@@ -73,8 +74,8 @@ These five human sign-off rows preserve the four mandatory gate names: Business 
 ## Approved Phase 2 milestone sequence (unchanged)
 
 1. **P2-00: Baseline Assessment** — already assessed and documented; no repetition authorized.
-2. **P2-01: Predictive Data Foundation** — bounded synthetic/non-production implementation is in progress; real-source integration remains blocked by pending external approvals and missing authoritative first-received source semantics.
-3. **P2-02: Forecasting Engine** — not started; bounded synthetic integration is authorized for the adopted weekly target using M17 only; no competing engine or new dependency.
+2. **P2-01: Predictive Data Foundation** — bounded synthetic/non-production implementation is complete in PR [#44](https://github.com/DevMagdi/BFS/pull/44), merged as `6726350fcdbbcd6c0028025d939ac5661e791fbc`; post-merge CI passed in run `46170604732`. Real-source integration remains blocked by pending external approvals and missing authoritative first-received source semantics.
+3. **P2-02: Forecasting Engine** — bounded synthetic integration is in progress using M17 only; the adopted target is constrained to weekly grain and a one-week horizon. No competing engine or new dependency. Real-source use remains pending approval.
 4. **P2-03: Model Evaluation** — not started; synthetic minimums are adopted for engineering, while human protocol approval remains pending for business acceptance and independent-evidence claims.
 5. **P2-04: Scenario Analysis** — not started; bounded synthetic scenario engineering is authorized, but real business variables and interpretation remain pending owner approval.
 6. **P2-05: Optimization Readiness** — not started; bounded readiness assessment is authorized; no solver or real optimization use without a demonstrated use case and separate approval.

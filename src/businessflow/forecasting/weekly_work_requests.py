@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import Field, StringConstraints, field_validator, model_validator
 
 from businessflow.forecasting.contracts import (
+    WEEKLY_WORK_REQUEST_FREQUENCY,
+    WEEKLY_WORK_REQUEST_TARGET_KEY,
     AwareDateTime,
     CodeText,
     ForecastContractModel,
@@ -798,10 +800,10 @@ def build_weekly_work_request_dataset(
         display_name="Weekly incoming work requests",
         data_origin="synthetic_fixture",
         source_lineage=lineage,
-        target_key="operations.weekly_work_requests",
+        target_key=WEEKLY_WORK_REQUEST_TARGET_KEY,
         target_label="Distinct work requests first received",
         unit="requests/week",
-        frequency="weekly",
+        frequency=WEEKLY_WORK_REQUEST_FREQUENCY,
         dimensions=[ForecastDimensionDefinition(key="workflow", label="Workflow")],
         observations=observations,
     )

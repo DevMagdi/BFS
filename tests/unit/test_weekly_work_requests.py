@@ -8,7 +8,13 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 import pytest
 
-from businessflow.forecasting.contracts import ForecastDatasetCreate
+from businessflow.forecasting.calculation import calculate_future_forecast
+from businessflow.forecasting.contracts import (
+    WEEKLY_WORK_REQUEST_HORIZON_PERIODS,
+    WEEKLY_WORK_REQUEST_TARGET_KEY,
+    ForecastDatasetCreate,
+    ForecastEvaluationProtocolCreate,
+)
 from businessflow.forecasting.weekly_work_requests import (
     WeeklyWorkRequestCoverage,
     WeeklyWorkRequestSnapshot,
@@ -212,6 +218,75 @@ def test_builds_deterministic_weekly_distinct_request_counts_with_lineage() -> N
     assert dataset.source_lineage.readiness_status == "ready_for_synthetic_evaluation"
     assert dataset.source_lineage.point_in_time_status == "eligible"
     assert "synthetic_only" in dataset.source_lineage.source_authority
+
+
+def test_weekly_target_flows_through_m17_for_one_week_and_abstains_when_history_is_short() -> None:
+    build = build_weekly_work_request_dataset(_complete_fixture())
+    dataset = build.dataset
+    assert dataset is not None
+    protocol = ForecastEvaluationProtocolCreate.model_validate(
+        {
+            "protocol_key": "operations.weekly-request-one-week",
+            "display_name": "Synthetic weekly request one-week run",
+            "target_key": WEEKLY_WORK_REQUEST_TARGET_KEY,
+            "frequency": "weekly",
+            "horizon_periods": WEEKLY_WORK_REQUEST_HORIZON_PERIODS,
+            "validation_periods": 1,
+            "holdout_periods": 1,
+            "metrics": ["mae", "rmse"],
+        }
+    )
+    snapshot = dataset.model_dump(mode="json", exclude={"expected_version"})
+    protocol_definition = protocol.model_dump(mode="json", exclude={"expected_version"})
+    forecast = calculate_future_forecast(
+        dataset_snapshot=snapshot,
+        protocol_definition=protocol_definition,
+        model_definition={"kind": "naive_last_value"},
+        model_version_id="00000000-0000-4000-8000-000000000001",
+        model_hash=_hash("weekly-request-naive-model"),
+    )
+
+    assert forecast == calculate_future_forecast(
+        dataset_snapshot=snapshot,
+        protocol_definition=protocol_definition,
+        model_definition={"kind": "naive_last_value"},
+        model_version_id="00000000-0000-4000-8000-000000000001",
+        model_hash=_hash("weekly-request-naive-model"),
+    )
+    assert forecast["forecast_status"] == "forecasted"
+    assert forecast["target"]["key"] == WEEKLY_WORK_REQUEST_TARGET_KEY  # type: ignore[index]
+    assert forecast["frequency"] == "weekly"
+    assert forecast["forecast_horizon_periods"] == 1
+    point = cast(list[dict[str, object]], forecast["forecast_points"])[0]
+    assert point["period_start"] == "2026-01-26"
+    assert point["prediction"] == "0"
+    assert point["dimension_values"] == {"workflow": "ops.intake"}
+
+    seasonal_naive = calculate_future_forecast(
+        dataset_snapshot=snapshot,
+        protocol_definition=protocol_definition,
+        model_definition={"kind": "seasonal_naive", "season_length": 4},
+        model_version_id="00000000-0000-4000-8000-000000000002",
+        model_hash=_hash("weekly-request-seasonal-model"),
+    )
+    assert seasonal_naive["forecast_status"] == "partial"
+    abstention = cast(list[dict[str, object]], seasonal_naive["forecast_points"])[0]
+    assert abstention["prediction"] is None
+    assert abstention["reason_codes"] == ["insufficient_training_history"]
+
+
+def test_weekly_request_target_requires_synthetic_p2_01_lineage() -> None:
+    dataset = build_weekly_work_request_dataset(_complete_fixture()).dataset
+    assert dataset is not None
+
+    unlineaged = dataset.model_dump(mode="json")
+    unlineaged.pop("source_lineage")
+    with pytest.raises(ValueError, match="synthetic P2-01 source lineage"):
+        ForecastDatasetCreate.model_validate(unlineaged)
+
+    caller_assertion = {**unlineaged, "data_origin": "caller_assertion"}
+    with pytest.raises(ValueError, match="synthetic P2-01 source lineage"):
+        ForecastDatasetCreate.model_validate(caller_assertion)
 
 
 def test_unknown_week_is_missing_not_zero_and_blocks_evaluation_readiness() -> None:

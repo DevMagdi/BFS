@@ -574,6 +574,132 @@ def test_forecasting_api_versions_replays_and_requires_independent_reviewer(
     )
 
 
+def test_weekly_work_request_dataset_uses_m17_one_week_run_and_replay(
+    _clear_forecast_evidence, client, settings
+) -> None:
+    owner_tokens = register_user(client, f"m17-weekly-owner-{uuid4().hex}@example.com")
+    owner_headers = auth_headers(owner_tokens)
+    tenant = create_tenant(
+        client,
+        owner_tokens,
+        name="M17 weekly request tenant",
+        company_name="M17 weekly request company",
+        key=f"m17-weekly-{uuid4().hex}",
+    )
+    base = _base(tenant["id"])
+    enabled_settings = settings.model_copy(update={"forecasting_enabled": True})
+
+    with TestClient(create_app(enabled_settings), raise_server_exceptions=False) as forecast_client:
+        created_dataset = forecast_client.post(
+            f"{base}/datasets",
+            json=_weekly_request_dataset_body(tenant["company"]["id"]),
+            headers=owner_headers,
+        )
+        assert created_dataset.status_code == 201, created_dataset.text
+        dataset = created_dataset.json()
+        dataset_id = dataset["dataset"]["id"]
+        lineage = dataset["snapshot"]["source_lineage"]
+        assert lineage["company_id"] == tenant["company"]["id"]
+        assert lineage["readiness_status"] == "ready_for_synthetic_evaluation"
+        assert lineage["point_in_time_status"] == "eligible"
+
+        created_model = forecast_client.post(
+            f"{base}/models",
+            json={
+                "model_key": "m17.weekly.naive",
+                "display_name": "Synthetic weekly naive baseline",
+                "definition": {"kind": "naive_last_value"},
+            },
+            headers=owner_headers,
+        )
+        assert created_model.status_code == 201, created_model.text
+        model = created_model.json()
+
+        protocol_body = {
+            "protocol_key": "m17.weekly.requests.one-week",
+            "display_name": "Synthetic weekly work-request protocol",
+            "target_key": "operations.weekly_work_requests",
+            "frequency": "weekly",
+            "horizon_periods": 1,
+            "validation_periods": 1,
+            "holdout_periods": 1,
+            "metrics": ["mae", "rmse"],
+        }
+        invalid_horizon = forecast_client.post(
+            f"{base}/protocols",
+            json={
+                **protocol_body,
+                "protocol_key": "m17.weekly.requests.two-week",
+                "horizon_periods": 2,
+            },
+            headers=owner_headers,
+        )
+        assert invalid_horizon.status_code == 422, invalid_horizon.text
+
+        created_protocol = forecast_client.post(
+            f"{base}/protocols", json=protocol_body, headers=owner_headers
+        )
+        assert created_protocol.status_code == 201, created_protocol.text
+        protocol_id = created_protocol.json()["id"]
+
+        created_run = forecast_client.post(
+            f"{base}/runs",
+            json={
+                "dataset_version_id": dataset_id,
+                "protocol_version_id": protocol_id,
+                "model_version_id": model["id"],
+            },
+            headers=owner_headers,
+        )
+        assert created_run.status_code == 201, created_run.text
+        run = created_run.json()
+        assert run["run"]["run_status"] == "forecasted"
+        assert run["run"]["company_id"] == tenant["company"]["id"]
+        assert run["run"]["dataset_hash"] == dataset["dataset"]["snapshot_hash"]
+        result = run["result_snapshot"]
+        assert result["forecast_horizon_periods"] == 1
+        assert result["target"]["key"] == "operations.weekly_work_requests"
+        assert result["forecast_start_period"] == "2026-01-12"
+        point = result["forecast_points"][0]
+        assert point["prediction"] == "1"
+        assert point["dimension_values"] == {"workflow": "ops.intake"}
+        assert result["governance_status"]["production_customer_data_authorization"] == (
+            "not_authorized"
+        )
+
+        replay = forecast_client.post(
+            f"{base}/runs/{run['run']['id']}/verify", headers=owner_headers
+        )
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["replay_status"] == "verified"
+
+        seasonal_model = forecast_client.post(
+            f"{base}/models",
+            json={
+                "model_key": "m17.weekly.seasonal",
+                "display_name": "Synthetic weekly seasonal-naive baseline",
+                "definition": {"kind": "seasonal_naive", "season_length": 2},
+            },
+            headers=owner_headers,
+        )
+        assert seasonal_model.status_code == 201, seasonal_model.text
+        insufficient_run = forecast_client.post(
+            f"{base}/runs",
+            json={
+                "dataset_version_id": dataset_id,
+                "protocol_version_id": protocol_id,
+                "model_version_id": seasonal_model.json()["id"],
+            },
+            headers=owner_headers,
+        )
+        assert insufficient_run.status_code == 201, insufficient_run.text
+        abstention = insufficient_run.json()
+        assert abstention["run"]["run_status"] == "partial"
+        insufficient_point = abstention["result_snapshot"]["forecast_points"][0]
+        assert insufficient_point["prediction"] is None
+        assert insufficient_point["reason_codes"] == ["insufficient_training_history"]
+
+
 def test_synthetic_fixture_approval_block_is_reached_with_complete_holdout_evidence(
     _clear_forecast_evidence, client, settings, admin_engine
 ) -> None:

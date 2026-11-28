@@ -22,6 +22,9 @@ from businessflow.calculation_core.decimal import parse_decimal_text, validate_c
 HASH_PATTERN = r"^[0-9a-f]{64}$"
 DECIMAL_PATTERN = r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$"
 KEY_PATTERN = r"^[a-z][a-z0-9._-]{1,63}$"
+WEEKLY_WORK_REQUEST_TARGET_KEY = "operations.weekly_work_requests"
+WEEKLY_WORK_REQUEST_FREQUENCY: Literal["weekly"] = "weekly"
+WEEKLY_WORK_REQUEST_HORIZON_PERIODS = 1
 
 HashText = Annotated[str, StringConstraints(strict=True, pattern=HASH_PATTERN)]
 UUIDText = Annotated[UUID, Field(strict=False)]
@@ -235,11 +238,15 @@ class ForecastDatasetCreate(ForecastContractModel):
         expected_evidence = (
             "synthetic_fixture" if self.data_origin == "synthetic_fixture" else "caller_assertion"
         )
+        if self.target_key == WEEKLY_WORK_REQUEST_TARGET_KEY and (
+            self.data_origin != "synthetic_fixture" or self.source_lineage is None
+        ):
+            raise ValueError("weekly work-request datasets require synthetic P2-01 source lineage")
         if self.source_lineage is not None and (
             self.data_origin != "synthetic_fixture"
-            or self.target_key != "operations.weekly_work_requests"
+            or self.target_key != WEEKLY_WORK_REQUEST_TARGET_KEY
             or self.unit != "requests/week"
-            or self.frequency != "weekly"
+            or self.frequency != WEEKLY_WORK_REQUEST_FREQUENCY
             or self.currency_code is not None
             or dimension_keys != ["workflow"]
         ):
@@ -354,6 +361,11 @@ class ForecastEvaluationProtocolCreate(ForecastContractModel):
     def validate_protocol(self) -> ForecastEvaluationProtocolCreate:
         if len(self.metrics) != len(set(self.metrics)):
             raise ValueError("evaluation metrics must be unique")
+        if self.target_key == WEEKLY_WORK_REQUEST_TARGET_KEY:
+            if self.frequency != WEEKLY_WORK_REQUEST_FREQUENCY:
+                raise ValueError("weekly work-request forecasting requires weekly frequency")
+            if self.horizon_periods != WEEKLY_WORK_REQUEST_HORIZON_PERIODS:
+                raise ValueError("weekly work-request forecasting requires a one-week horizon")
         if self.outlier_method == "tukey_iqr_flag_only":
             if self.outlier_iqr_multiplier is None:
                 raise ValueError("tukey_iqr_flag_only requires an explicit IQR multiplier")

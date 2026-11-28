@@ -18,6 +18,8 @@ from businessflow.forecasting.calculation import (
     model_comparison_summary,
 )
 from businessflow.forecasting.contracts import (
+    WEEKLY_WORK_REQUEST_HORIZON_PERIODS,
+    WEEKLY_WORK_REQUEST_TARGET_KEY,
     ForecastDatasetCreate,
     ForecastEvaluationCreate,
     ForecastEvaluationProtocolCreate,
@@ -181,6 +183,25 @@ def test_validation_holdout_and_future_run_are_deterministic_and_disjoint() -> N
     assert forecast_points[0]["prediction_interval"]["coverage_guarantee"] == (  # type: ignore[index]
         "not_established_for_time_series_dependence"
     )
+
+
+def test_weekly_work_request_protocol_fixes_weekly_grain_and_one_week_horizon() -> None:
+    payload = _protocol().model_dump(mode="json")
+    payload.update(
+        {
+            "target_key": WEEKLY_WORK_REQUEST_TARGET_KEY,
+            "frequency": "weekly",
+            "horizon_periods": WEEKLY_WORK_REQUEST_HORIZON_PERIODS,
+        }
+    )
+    protocol = ForecastEvaluationProtocolCreate.model_validate(payload)
+    assert protocol.frequency == "weekly"
+    assert protocol.horizon_periods == 1
+
+    with pytest.raises(ValueError, match="one-week horizon"):
+        ForecastEvaluationProtocolCreate.model_validate({**payload, "horizon_periods": 2})
+    with pytest.raises(ValueError, match="weekly frequency"):
+        ForecastEvaluationProtocolCreate.model_validate({**payload, "frequency": "daily"})
 
 
 def test_missing_actual_policy_can_report_or_block_the_evaluation() -> None:
